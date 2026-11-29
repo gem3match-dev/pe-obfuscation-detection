@@ -1,89 +1,117 @@
-# Detecting obfuscated PE code: why entropy fails and what to measure instead
+# Detecting XOR obfuscation in PE code — and undoing it
 
-Measured on real Windows binaries, not synthetic samples. Every number below comes from a script in this repository and can be reproduced.
+Two tools and the measurements behind them, built on real Windows binaries rather than synthetic samples.
 
-## The claim, in one table
+The short version: **Shannon entropy is exactly unchanged by XOR, so any detector that thresholds on entropy cannot see it.** Disassembly coverage can.
 
-Sample: `C:\Windows\System32\advapi32.dll`, `.text` section, **471,040 bytes**.
+```
+sample    C:\Windows\System32\version.dll   .text  12,288 bytes
 
-| Transformation | Shannon entropy | Disassembly coverage |
-|---|---:|---:|
-| Original | **6.2347** | 22.14% |
-| XOR 0x5A (whole section) | **6.2347** | **0.00%** |
-| XOR 0xFF (bitwise NOT) | **6.2347** | **0.00%** |
-| Byte-permutation (block-cipher style) | **6.2347** | **0.01%** |
+case          entropy    disassembly coverage
+original      5.4067     100.00%
+xor 0x5A      5.4067       2.54%
+xor 0xFF      5.4067       0.69%
+xor 0x01      5.4067       0.13%
+permuted      5.4067       0.41%
+```
 
-Entropy change: **+0.0000** in all three cases. A tool that thresholds on entropy reports "normal" for a section whose code is now completely undecodable.
+Entropy delta: **+0.0000** on every row. Coverage: 100% → 2.54%.
 
-## Why the entropy is exactly unchanged
+## What is in here
 
-XOR is a **bijection**: it maps each byte value to exactly one other byte value, one-to-one. Shannon entropy is computed from the *multiset* of byte frequencies. A bijection permutes the labels on that multiset without changing which counts appear. So:
+| file | what it does |
+|---|---|
+| [`detect_obfuscation.py`](detect_obfuscation.py) | measures entropy and coverage side by side for a PE section |
+| [`peunxor.py`](peunxor.py) | **recovers the XOR key and writes back an identical file** |
+| [`COMPARISON.md`](COMPARISON.md) | three-tool test against existing PE packer detectors |
+| [`PEUNXOR.md`](PEUNXOR.md) | full documentation for the recovery tool |
+
+Install the detector from PyPI if you just want the measurement:
+
+```
+pip install peobf
+peobf check suspicious.dll
+```
+
+## Recovery, verified end to end
+
+`peunxor.py` tries all 255 single-byte keys, scores each by how much of the section decodes, and writes back the winner:
+
+```
+$ python peunxor.py version_xor5A.dll --verify version_orig.dll
+
+  .text   12,288 字节   @ 偏移 4,096
+  当前状态：覆盖率 2.54%
+
+  key     coverage
+  0x5A    100.00%   <- 最佳
+  0x03      5.70%
+  0x23      4.36%
+
+  与次优差距 94.30 个百分点（区分明确）
+  已写出  version_xor5A_restored.dll
+  与参照文件比对：✅ 逐字节一致
+```
+
+The gap between the right key and the runner-up is 94 percentage points. Nothing to tune, nothing to eyeball.
+
+It also **refuses to act on files that do not need repair** — if the section already decodes above 20%, it says so and writes nothing. An earlier version searched keys on a clean file, found a meaningless 5.70% "best" and produced a corrupted copy; that is the bug this guard prevents.
+
+## Why entropy cannot do this
+
+XOR is a bijection: each byte value maps to exactly one other byte value, one-to-one. Shannon entropy is computed from the multiset of byte frequencies, so
 
 ```
 H(XOR(data, k)) == H(data)     for every key k
 ```
 
-This is not an approximation or a small delta — it is an identity. Verified above to four decimal places on a 460 KB real-world section.
+This is an identity, not a small delta — verified above to four decimals on a 12 KB real-world section, for three different keys.
 
-The same holds for byte-permutation (a transposition of positions) so long as it does not truncate or repeat bytes.
+Key search by entropy is therefore impossible in principle: all 255 candidates score identically. Coverage is the measurement that moves, because the instruction stream stops being instructions.
 
-## What actually changes
+## Tested against existing detectors
 
-The instruction stream stops being instructions. `capstone` decoding a XOR-0x5A section covers **0.00%** of its bytes — not "a few", zero. The decoder tries from the section start, fails to form a single valid instruction, and stops.
+Both `entropystrip` 1.3.0 and `packerscope` 0.4.0 report the obfuscated files as clean, with numbers identical to the unmodified file:
 
-```
-Original   22.14%    (x64 code has padding and data interleaved; 100% is not expected)
-XOR 0x5A    0.00%    (not a single decodable instruction)
-```
+| file | entropystrip | packerscope | this repo |
+|---|---|---|---|
+| version_orig.dll | `OK`, score 50 | `is_packed=False`, 0.0204 | `looks_normal`, 100.00% |
+| version_xor5A.dll | **`OK`, score 50** | **`is_packed=False`, 0.0204** | `undecodable_low_entropy`, **2.54%**, key **0x5A** |
+| version_xorFF.dll | `OK`, score 50 | `is_packed=False`, 0.0204 | `undecodable_low_entropy`, **0.69%**, key **0xFF** |
 
-That gap — 22 percentage points against 0 — is the signal. It is measurable without knowing the key, without unpacking, and without executing anything.
+Full per-detector logs and reproduction steps in [COMPARISON.md](COMPARISON.md). Reported upstream as documentation gaps, not implementation bugs — the arithmetic in both tools is correct, it just does not cover this case:
 
-## What this means in practice
-
-If you are handed a DLL that "suddenly stopped loading" and you want to know whether it was encrypted, patched, or corrupted:
-
-1. **Do not trust entropy alone.** Entropy above ~7.0 suggests compression or encryption, but entropy *below* 7.0 proves nothing. An XOR-obfuscated section sits at whatever entropy the original had.
-2. **Measure decodable instruction coverage.** Decode from the section start with a disassembler; the fraction of bytes consumed by valid instructions is the discriminator.
-3. **Read the section flags, not just the sizes.** A section that is `R+X` with near-zero decodable code is a strong anomaly. In the table above, the original `.text` is `RX` with 22% coverage; the encrypted version is `RX` with 0%.
-4. **Check whether the section is even where code should be.** In `advapi32.dll`, `fothk` is a 4,096-byte `RX` section with entropy **0.0159** — near-zero because it is mostly a jump table of identical stubs. Entropy flags it as suspicious; reading it shows it is benign. Both directions of false positive are real.
-
-## Real section layout, for reference
-
-`advapi32.dll` (778,352 bytes, PE32+, 8 sections):
-
-```
-  name        VA          raw size    entropy   perms
-  .text       0x1000       471,040    6.2347    RX
-  fothk       0x74000        4,096    0.0159    RX
-  .rdata      0x75000      233,472    4.6996    R
-  .data       0xae000       12,288    0.8552    RW
-  .pdata      0xb3000       20,480    5.2377    R
-  .didat      0xb8000        4,096    1.2959    RW
-  .rsrc       0xb9000        4,096    1.6339    R
-  .reloc      0xba000        8,192    5.0584    R
-```
-
-`version.dll` (55,192 bytes, 7 sections) shows the same pattern at smaller scale, with `.text` at entropy 5.4067 and 12,288 bytes.
-
-## Reproducing this
-
-The measurement script is `detect_obfuscation.py` in this repository. It needs `pefile` and `capstone`:
-
-```
-pip install pefile capstone
-python detect_obfuscation.py C:\Windows\System32\advapi32.dll
-```
-
-It prints, for the real file and for three transformed copies, the entropy and the disassembly coverage side by side.
+- entropystrip — https://github.com/dwexi/entropystrip/issues/1
+- packerscope — https://github.com/salmanmallah/packerscope/issues/1
 
 ## What this does not do
 
-- It does not identify the encryption key. XOR with a single byte is trivially recoverable by trying all 255 keys and scoring coverage; a longer key or a block cipher needs more work, and that is a separate tool.
-- It does not prove the file is malicious. Obfuscation is used by protectors and packers legitimately. The measurement says "the code is not decodable as-is", not "the code is hostile".
-- It does not handle sections whose code legitimately starts with data jumps. Coverage of 22% on a system DLL is normal; coverage of 0% is not.
+- **Multi-byte XOR, block ciphers, virtualized code.** The 255-key search does not scale; `peunxor.py` exits 2 rather than guessing.
+- **Import tables, relocations, signatures.** If a file fails to load for one of those reasons, coverage will look normal and this tool will correctly tell you it is not a single-byte XOR problem — it will not fix the real cause.
+- **Maliciousness.** Protectors obfuscate legitimately. The measurement says "this code is not decodable as-is", nothing more.
+- **Complete coverage detection.** A section holding data with code-like flags also scores near zero. The verdicts combine entropy and coverage for that reason.
 
-## Why I built this
+## Reproducing
 
-I bid on a job to repair a DLL whose core module had been encrypted. The first thing I did was check whether the diagnosis was even correct, because "the DLL is encrypted" and "the DLL is corrupted" and "the DLL was replaced by a loader stub" need three different repair strategies. Entropy got the answer wrong on the synthetic test; disassembly coverage got it right. The table at the top is that check, run on a real Windows binary rather than a toy file.
+```
+pip install pefile capstone
 
-If you have a DLL that fails to load and you need to know which of those three it is before touching it, the measurement is the first step and it takes under a second.
+python -c "
+import shutil, pefile
+src = r'C:\Windows\System32\version.dll'
+shutil.copy2(src, 'version_orig.dll')
+data = bytearray(open(src,'rb').read())
+pe = pefile.PE(data=bytes(data), fast_load=True)
+s = [x for x in pe.sections if x.Name.rstrip(b'\0') == b'.text'][0]
+for i in range(s.PointerToRawData, s.PointerToRawData + s.SizeOfRawData):
+    data[i] ^= 0x5A
+open('version_xor5A.dll','wb').write(bytes(data))
+"
+
+python detect_obfuscation.py version_xor5A.dll
+python peunxor.py version_xor5A.dll --verify version_orig.dll
+```
+
+## License
+
+MIT
