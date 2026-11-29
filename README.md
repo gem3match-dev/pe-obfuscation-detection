@@ -1,5 +1,17 @@
 # Detecting XOR obfuscation in PE code — and undoing it
 
+**Download the GUI (Windows, no Python needed):**
+[PE-Doctor-Pro-1.0.0-win64.zip](https://github.com/gem3match-dev/pe-obfuscation-detection/releases/download/v1.0.0/PE-Doctor-Pro-1.0.0-win64.zip) — unzip, double-click `PE-Doctor-Pro.exe`.
+
+**Or from the command line:**
+```
+pip install peobf
+peobf check suspicious.dll
+```
+
+---
+
+
 Two tools and the measurements behind them, built on real Windows binaries rather than synthetic samples.
 
 The short version: **Shannon entropy is exactly unchanged by XOR, so any detector that thresholds on entropy cannot see it.** Disassembly coverage can.
@@ -16,6 +28,12 @@ permuted      5.4067       0.41%
 ```
 
 Entropy delta: **+0.0000** on every row. Coverage: 100% → 2.54%.
+
+## The GUI
+
+![PE Doctor Pro](https://raw.githubusercontent.com/gem3match-dev/pe-obfuscation-detection/main/docs/screenshot.png)
+
+Select a file, see every section with its entropy and decodable-coverage side by side, and recover an XOR'd section in one click. The tool refuses to touch a section that already decodes — that guard exists because an earlier build searched keys on a clean file and wrote a corrupted copy.
 
 ## What is in here
 
