@@ -90,6 +90,51 @@ H(XOR(data, k)) == H(data)     for every key k
 
 Any detector that decides "packed or not" from entropy thresholds is structurally unable to see this. That is not a bug in entropystrip — it is the arithmetic of what entropy measures. Coverage is the measurement that changes, because the instruction stream stops being instructions.
 
+
+## packerscope 0.4.0 — also reports all three as unpacked
+
+Same three files, `packerscope batch .`:
+
+```
+file            is_packed   confidence              reasons
+version_orig    False       0.02040816326530612     2 suspicious APIs: GetProcAddress, LoadLibraryW
+version_xor5A   False       0.02040816326530612     2 suspicious APIs: GetProcAddress, LoadLibraryW
+version_xorFF   False       0.02040816326530612     2 suspicious APIs: GetProcAddress, LoadLibraryW
+```
+
+Confidence identical to all 17 decimal places. Per-detector logs:
+
+| detector | result on all three |
+|---|---|
+| `entropy_detector` | `is_packed=False  max_section=5.4067` |
+| `section_detector` | `is_packed=False  packer_hint=none  section_count=7` |
+| `iat_detector` | `is_packed=False  dll_count=22  suspicious_count=2` |
+| `entrypoint_detector` | `is_packed=False  ep_section=.text  stub_detected=False` |
+| `signature_detector` | `matches=0  packer_hint=none  total_sigs=38` |
+| `heuristic_detector` | `is_packed=False  score=0.0204` |
+| `pe_structure_detector` | two files `is_packed=True`, one `False` — structural anomalies, unrelated to the transform; final verdict `False` for all three |
+
+`max_section_entropy` is 5.4067 in every report. `whole_entropy` differs (4.4326 / 4.7627 / 4.7107) but that includes the overlay, not the code.
+
+packerscope lists `capstone` in its `[analysis]` extra, but the detection reports show no decodability measurement — the extra appears to matter for post-detection unpacking, not for detection itself.
+
+## Three-tool summary
+
+| file | entropystrip | packerscope | peobf |
+|---|---|---|---|
+| version_orig.dll | `OK`, score 50 | `is_packed=False`, 0.0204 | `looks_normal`, 100.00% |
+| version_xor5A.dll | **`OK`, score 50** | **`is_packed=False`, 0.0204** | `undecodable_low_entropy`, **2.54%**, key **0x5A** |
+| version_xorFF.dll | `OK`, score 50 | `is_packed=False`, 0.0204 | `undecodable_low_entropy`, **0.69%**, key **0xFF** |
+
+Neither competitor distinguishes the transformed files from the original. Both measure `.text` entropy at 5.41/5.4067 — which is correct, and is exactly why the reading cannot change.
+
+Reported upstream, with full reproduction:
+
+- entropystrip — https://github.com/dwexi/entropystrip/issues/1
+- packerscope — https://github.com/salmanmallah/packerscope/issues/1
+
+Both are framed as documentation gaps, not implementation bugs, because the arithmetic is not wrong: entropy is invariant under XOR by construction.
+
 ## Scope of the claim
 
 This is one class of obfuscation (single-byte XOR), tested on one real binary. It does not establish that:
